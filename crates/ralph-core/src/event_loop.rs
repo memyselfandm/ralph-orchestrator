@@ -555,6 +555,9 @@ impl EventLoop {
         output: &str,
         success: bool,
     ) -> Option<TerminationReason> {
+        // Capture previous last_hat before overwriting (used for event validation)
+        let previous_hat = self.state.last_hat.clone();
+
         self.state.iteration += 1;
         self.state.last_hat = Some(hat_id.clone());
 
@@ -612,9 +615,45 @@ impl EventLoop {
         let parser = EventParser::new().with_source(hat_id.clone());
         let events = parser.parse(output);
 
+        // Get the active hat for validation (the hat persona that was executing)
+        // In multi-hat mode, hat_id is "ralph" but the active hat is determined by pending events
+        // Use previous_hat (captured before this iteration) for validation
+        let active_hat_id = &previous_hat.clone().unwrap_or_else(|| hat_id.clone());
+
+        // Validate events against the active hat's publishes list
+        // Bug fix: Previously any event topic was accepted, causing invented topics
+        let mut topic_validated_events = Vec::new();
+        for event in events {
+            if self.registry.can_publish(active_hat_id, event.topic.as_str()) {
+                topic_validated_events.push(event);
+            } else {
+                // Invalid topic - reject with feedback
+                let allowed = self.registry.get_allowed_publishes(active_hat_id);
+                warn!(
+                    hat = %active_hat_id.as_str(),
+                    topic = %event.topic,
+                    allowed = ?allowed,
+                    "Rejected invalid event topic - not in hat's publishes list"
+                );
+
+                // Synthesize a feedback event so the next iteration knows what went wrong
+                let feedback = Event::new(
+                    "event.rejected",
+                    format!(
+                        "Invalid topic '{}' from {}. Allowed topics: {}",
+                        event.topic,
+                        active_hat_id.as_str(),
+                        allowed.join(", ")
+                    ),
+                )
+                .with_source(hat_id.clone());
+                topic_validated_events.push(feedback);
+            }
+        }
+
         // Validate build.done events have backpressure evidence
         let mut validated_events = Vec::new();
-        for event in events {
+        for event in topic_validated_events {
             if event.topic.as_str() == "build.done" {
                 if let Some(evidence) = EventParser::parse_backpressure_evidence(&event.payload) {
                     if evidence.all_passed() {
@@ -843,21 +882,24 @@ impl EventLoop {
         let mut has_orphans = false;
 
         for event in result.events {
-            // Check if any hat subscribes to this event
+            let proto_event = if let Some(payload) = event.payload {
+                Event::new(event.topic.as_str(), &payload)
+            } else {
+                Event::new(event.topic.as_str(), "")
+            };
+
+            // Check if any custom hat subscribes to this event
             if self.registry.has_subscriber(&event.topic) {
                 // Route to subscriber via EventBus
-                let proto_event = if let Some(payload) = event.payload {
-                    Event::new(event.topic.as_str(), &payload)
-                } else {
-                    Event::new(event.topic.as_str(), "")
-                };
                 self.bus.publish(proto_event);
             } else {
-                // Orphaned event - Ralph will handle it
+                // Orphaned event - publish to Ralph (registered as "*" subscriber)
+                // Bug fix: Previously orphan events were dropped; now they're routed to Ralph
                 debug!(
                     topic = %event.topic,
-                    "Event has no subscriber - will be handled by Ralph"
+                    "Event has no custom hat subscriber - routing to Ralph"
                 );
+                self.bus.publish(proto_event);
                 has_orphans = true;
             }
         }
@@ -2193,6 +2235,148 @@ hats:
             active_hat_id.as_str(),
             "ralph",
             "Should return ralph when no pending events"
+        );
+    }
+
+    // === Bug fix tests: Event topic validation ===
+
+    #[test]
+    fn test_invalid_event_topic_rejected() {
+        // Bug fix test: Hats can only publish topics in their publishes list
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut event_loop = EventLoop::new(config);
+        event_loop.initialize("Test");
+
+        // Set last_hat to implementer (simulating implementer was executing)
+        event_loop.state.last_hat = Some(HatId::new("implementer"));
+
+        // Implementer publishes an invented topic that's not in its publishes list
+        let output = r#"<event topic="implementation.start">Starting implementation</event>"#;
+        event_loop.process_output(&HatId::new("ralph"), output, true);
+
+        // The invented topic should be rejected and event.rejected should be published instead
+        // Check that the bus has an event.rejected event
+        let ralph_id = HatId::new("ralph");
+        let pending = event_loop.bus.peek_pending(&ralph_id);
+        assert!(
+            pending
+                .map(|events| events
+                    .iter()
+                    .any(|e| e.topic.as_str() == "event.rejected"))
+                .unwrap_or(false),
+            "Invalid topic should generate event.rejected"
+        );
+    }
+
+    #[test]
+    fn test_valid_event_topic_accepted() {
+        // Hats can publish topics in their publishes list
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut event_loop = EventLoop::new(config);
+        event_loop.initialize("Test");
+
+        // Set last_hat to implementer (simulating implementer was executing)
+        event_loop.state.last_hat = Some(HatId::new("implementer"));
+
+        // Implementer publishes a valid topic
+        let output = r#"<event topic="implementation.done">Done implementing</event>"#;
+        event_loop.process_output(&HatId::new("ralph"), output, true);
+
+        // Valid topic should be accepted (no event.rejected)
+        let ralph_id = HatId::new("ralph");
+        let pending = event_loop.bus.peek_pending(&ralph_id);
+        let has_rejected = pending
+            .map(|events| {
+                events
+                    .iter()
+                    .any(|e| e.topic.as_str() == "event.rejected")
+            })
+            .unwrap_or(false);
+        assert!(!has_rejected, "Valid topic should not generate event.rejected");
+    }
+
+    #[test]
+    fn test_ralph_can_publish_any_topic() {
+        // Ralph (coordinator) can publish any event to delegate to hats
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut event_loop = EventLoop::new(config);
+        event_loop.initialize("Test");
+
+        // Set last_hat to ralph (Ralph was executing)
+        event_loop.state.last_hat = Some(HatId::new("ralph"));
+
+        // Ralph publishes to delegate
+        let output = r#"<event topic="spec.approved">Spec looks good</event>"#;
+        event_loop.process_output(&HatId::new("ralph"), output, true);
+
+        // Ralph's events should always be accepted
+        let ralph_id = HatId::new("ralph");
+        let pending = event_loop.bus.peek_pending(&ralph_id);
+        let has_rejected = pending
+            .map(|events| {
+                events
+                    .iter()
+                    .any(|e| e.topic.as_str() == "event.rejected")
+            })
+            .unwrap_or(false);
+        assert!(!has_rejected, "Ralph should be able to publish any topic");
+    }
+
+    #[test]
+    fn test_hat_without_publishes_list_allows_any() {
+        // Hats without a publishes list operate in permissive mode
+        let yaml = r#"
+hats:
+  simple_hat:
+    name: "Simple Hat"
+    triggers: ["task.start"]
+    # No publishes list
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let mut event_loop = EventLoop::new(config);
+        event_loop.initialize("Test");
+
+        // Set last_hat to simple_hat
+        event_loop.state.last_hat = Some(HatId::new("simple_hat"));
+
+        // Simple hat publishes any topic
+        let output = r#"<event topic="random.topic">Something happened</event>"#;
+        event_loop.process_output(&HatId::new("ralph"), output, true);
+
+        // Should be accepted (permissive mode)
+        let ralph_id = HatId::new("ralph");
+        let pending = event_loop.bus.peek_pending(&ralph_id);
+        let has_rejected = pending
+            .map(|events| {
+                events
+                    .iter()
+                    .any(|e| e.topic.as_str() == "event.rejected")
+            })
+            .unwrap_or(false);
+        assert!(
+            !has_rejected,
+            "Hat without publishes list should allow any topic"
         );
     }
 }

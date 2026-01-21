@@ -94,6 +94,9 @@ impl HatlessRalph {
     pub fn build_prompt(&self, context: &str, active_hats: &[&ralph_proto::Hat]) -> String {
         let mut prompt = self.core_prompt();
 
+        // Check if this is a task.start event (used for starting_event instruction)
+        let is_task_start = context.contains("task.start");
+
         // Include pending events BEFORE workflow so Ralph sees the task first
         if !context.trim().is_empty() {
             prompt.push_str("## PENDING EVENTS\n\n");
@@ -112,7 +115,7 @@ impl HatlessRalph {
         }
 
         if let Some(topology) = &self.hat_topology {
-            prompt.push_str(&self.hats_section(topology, active_hats));
+            prompt.push_str(&self.hats_section(topology, active_hats, is_task_start));
         }
 
         prompt.push_str(&self.event_writing_section());
@@ -233,15 +236,25 @@ Until all tasks `[x]` or `[~]`.
         }
     }
 
-    fn hats_section(&self, topology: &HatTopology, active_hats: &[&ralph_proto::Hat]) -> String {
+    fn hats_section(
+        &self,
+        topology: &HatTopology,
+        active_hats: &[&ralph_proto::Hat],
+        is_task_start: bool,
+    ) -> String {
         let mut section = String::from("## HATS\n\nDelegate via events.\n\n");
 
-        // Include starting_event instruction if configured
+        // Include starting_event instruction ONLY when task.start is the pending event
+        // Bug fix: Previously this was shown unconditionally, causing Claude to
+        // publish the starting event instead of the correct event for the active hat
+        // (e.g., showing "publish spec.start" when spec.ready was pending)
         if let Some(ref starting_event) = self.starting_event {
-            section.push_str(&format!(
-                "**After coordination, publish `{}` to start the workflow.**\n\n",
-                starting_event
-            ));
+            if is_task_start {
+                section.push_str(&format!(
+                    "**After coordination, publish `{}` to start the workflow.**\n\n",
+                    starting_event
+                ));
+            }
         }
 
         // Derive Ralph's triggers and publishes from topology
@@ -625,8 +638,9 @@ hats:
     }
 
     #[test]
-    fn test_starting_event_in_prompt() {
-        // When starting_event is configured, prompt should include delegation instruction
+    fn test_starting_event_in_prompt_on_task_start() {
+        // When starting_event is configured AND event is task.start,
+        // prompt should include delegation instruction
         let yaml = r#"
 hats:
   tdd_writer:
@@ -643,12 +657,43 @@ hats:
             Some("tdd.start".to_string()),
         );
 
-        let prompt = ralph.build_prompt("", &[]);
+        // Include task.start in context to trigger starting_event instruction
+        let prompt = ralph.build_prompt("Event: task.start - Initial task", &[]);
 
-        // Should include delegation instruction
+        // Should include delegation instruction when task.start is pending
         assert!(
             prompt.contains("After coordination, publish `tdd.start` to start the workflow"),
-            "Prompt should include starting_event delegation instruction"
+            "Prompt should include starting_event delegation instruction on task.start"
+        );
+    }
+
+    #[test]
+    fn test_starting_event_not_shown_on_other_events() {
+        // Bug fix test: starting_event instruction should NOT appear
+        // when the pending event is NOT task.start (e.g., spec.ready)
+        let yaml = r#"
+hats:
+  spec_critic:
+    name: "Spec Critic"
+    triggers: ["spec.ready"]
+    publishes: ["spec.approved"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+        let ralph = HatlessRalph::new(
+            "LOOP_COMPLETE",
+            config.core.clone(),
+            &registry,
+            Some("spec.start".to_string()),
+        );
+
+        // Context contains spec.ready, NOT task.start
+        let prompt = ralph.build_prompt("Event: spec.ready - Spec is ready for review", &[]);
+
+        // Should NOT include starting_event instruction since this is not task.start
+        assert!(
+            !prompt.contains("After coordination, publish `spec.start`"),
+            "starting_event instruction should NOT appear for non-task.start events"
         );
     }
 
