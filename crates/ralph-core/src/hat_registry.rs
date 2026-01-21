@@ -148,6 +148,46 @@ impl HatRegistry {
         // Fall back to full linear scan
         self.hats.values().find(|hat| hat.is_subscribed_str(topic))
     }
+
+    /// Checks if a hat is allowed to publish a specific topic.
+    ///
+    /// Returns true if:
+    /// - The hat_id is "ralph" (Ralph can publish any event to delegate to hats)
+    /// - The hat has the topic in its `publishes` list
+    /// - The hat has no `publishes` list configured (permissive mode)
+    ///
+    /// Used for validating events emitted by agents to catch invented topics.
+    pub fn can_publish(&self, hat_id: &HatId, topic: &str) -> bool {
+        // Ralph (the coordinator) can publish any event
+        if hat_id.as_str() == "ralph" {
+            return true;
+        }
+
+        // Look up the hat
+        let Some(hat) = self.hats.get(hat_id) else {
+            // Unknown hat - allow (should not happen in practice)
+            return true;
+        };
+
+        // If no publishes list, allow any event (permissive mode for simple hats)
+        if hat.publishes.is_empty() {
+            return true;
+        }
+
+        // Check if topic is in the allowed publishes list
+        let topic_obj = Topic::new(topic);
+        hat.publishes.contains(&topic_obj)
+    }
+
+    /// Returns the list of allowed publish topics for a hat.
+    ///
+    /// Used for feedback messages when a hat publishes an invalid topic.
+    pub fn get_allowed_publishes(&self, hat_id: &HatId) -> Vec<String> {
+        self.hats
+            .get(hat_id)
+            .map(|hat| hat.publishes.iter().map(|t| t.as_str().to_string()).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +345,103 @@ hats:
             "Performance degraded: {} ns/op",
             ns_per_op
         );
+    }
+
+    // === can_publish() validation tests ===
+
+    #[test]
+    fn test_can_publish_ralph_allows_any() {
+        // Ralph (the coordinator) can publish any event to delegate to hats
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+
+        let ralph_id = HatId::new("ralph");
+        assert!(registry.can_publish(&ralph_id, "spec.approved"));
+        assert!(registry.can_publish(&ralph_id, "implementation.done"));
+        assert!(registry.can_publish(&ralph_id, "invented.topic"));
+        assert!(registry.can_publish(&ralph_id, "anything.goes"));
+    }
+
+    #[test]
+    fn test_can_publish_hat_with_publishes_list() {
+        // Hat with publishes list can only publish those topics
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done", "implementation.blocked"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+
+        let impl_id = HatId::new("implementer");
+
+        // Allowed topics
+        assert!(registry.can_publish(&impl_id, "implementation.done"));
+        assert!(registry.can_publish(&impl_id, "implementation.blocked"));
+
+        // Disallowed topics (invented)
+        assert!(!registry.can_publish(&impl_id, "implementation.start"));
+        assert!(!registry.can_publish(&impl_id, "spec.approved")); // This is a trigger, not a publish
+        assert!(!registry.can_publish(&impl_id, "invented.topic"));
+    }
+
+    #[test]
+    fn test_can_publish_hat_without_publishes_list() {
+        // Hat without publishes list operates in permissive mode
+        let yaml = r#"
+hats:
+  simple_hat:
+    name: "Simple Hat"
+    triggers: ["task.start"]
+    # No publishes list - permissive mode
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+
+        let hat_id = HatId::new("simple_hat");
+
+        // Permissive mode allows any topic
+        assert!(registry.can_publish(&hat_id, "task.done"));
+        assert!(registry.can_publish(&hat_id, "anything.goes"));
+    }
+
+    #[test]
+    fn test_get_allowed_publishes() {
+        let yaml = r#"
+hats:
+  implementer:
+    name: "Implementer"
+    triggers: ["spec.approved"]
+    publishes: ["implementation.done", "implementation.blocked"]
+"#;
+        let config: RalphConfig = serde_yaml::from_str(yaml).unwrap();
+        let registry = HatRegistry::from_config(&config);
+
+        let impl_id = HatId::new("implementer");
+        let allowed = registry.get_allowed_publishes(&impl_id);
+
+        assert_eq!(allowed.len(), 2);
+        assert!(allowed.contains(&"implementation.done".to_string()));
+        assert!(allowed.contains(&"implementation.blocked".to_string()));
+    }
+
+    #[test]
+    fn test_get_allowed_publishes_unknown_hat() {
+        let config = RalphConfig::default();
+        let registry = HatRegistry::from_config(&config);
+
+        let unknown_id = HatId::new("unknown_hat");
+        let allowed = registry.get_allowed_publishes(&unknown_id);
+
+        assert!(allowed.is_empty());
     }
 }
